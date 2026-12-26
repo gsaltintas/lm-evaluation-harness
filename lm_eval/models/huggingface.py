@@ -29,6 +29,8 @@ from lm_eval import utils
 from lm_eval.api.model import TemplateLM
 from lm_eval.api.registry import register_model
 from lm_eval.models.utils import (
+    DEFAULT_MAX_LENGTH,
+    TOKENIZER_INFINITY,  # noqa
     Collator,
     _add_special_kwargs,
     configure_pad_token,
@@ -36,6 +38,7 @@ from lm_eval.models.utils import (
     has_bos_prefix,
     normalize_gen_kwargs,
     postprocess_generated_text,
+    resolve_max_length,
 )
 from lm_eval.models.utils_hf import (
     clear_torch_cache,
@@ -53,7 +56,6 @@ if TYPE_CHECKING:
     from lm_eval.api.instance import Instance
 
 eval_logger = logging.getLogger(__name__)
-TOKENIZER_INFINITY = 1000000000000000019884624838656
 
 
 class _NonHFTokenizerWrapper:
@@ -65,6 +67,29 @@ class _NonHFTokenizerWrapper:
     bos_token: str | None = None
     eos_token: str | None = None
     padding_side: str = "left"
+    name_or_path: str = ""
+    is_prefix_stable: bool = True
+
+    @property
+    def tokenizer_name(self) -> str:
+        return self.name_or_path.replace("/", "__")
+
+    def apply_chat_template(
+        self,
+        chat_history: list[dict[str, str]],
+        tokenize: bool = False,
+        add_generation_prompt: bool = True,
+        **kwargs,
+    ) -> str | list[int]:
+        lines = [
+            f"{msg.get('role', '')}: {msg.get('content', '')}" for msg in chat_history
+        ]
+        if add_generation_prompt:
+            lines.append("assistant:")
+        rendered = "\n".join(lines)
+        if tokenize:
+            return self.encode(rendered, add_special_tokens=True)
+        return rendered
 
     def encode(
         self, string: str, add_special_tokens: bool = False, **kwargs
@@ -89,7 +114,9 @@ class _NonHFTokenizerWrapper:
     ) -> dict:
         if isinstance(strings, str):
             strings = [strings]
-        encoded = [self.encode(s) for s in strings]
+        encoded = [
+            self.encode(s, add_special_tokens=add_special_tokens) for s in strings
+        ]
         if truncation and max_length:
             encoded = [e[-max_length:] for e in encoded]
         max_len = max((len(e) for e in encoded), default=0)
@@ -115,7 +142,10 @@ class _NonHFTokenizerWrapper:
 class TokenMonsterHFWrapper(_NonHFTokenizerWrapper):
     """Wraps tokenmonster to match the HuggingFace tokenizer interface for HFLM."""
 
+    is_prefix_stable: bool = False
+
     def __init__(self, vocab_name: str) -> None:
+        self.name_or_path = vocab_name
         try:
             import tokenmonster
 
@@ -144,11 +174,23 @@ class TokenMonsterHFWrapper(_NonHFTokenizerWrapper):
 class TekkenHFWrapper(_NonHFTokenizerWrapper):
     """Wraps mistral-common tekken tokenizer to match the HuggingFace tokenizer interface for HFLM."""
 
-    def __init__(self) -> None:
+    is_prefix_stable: bool = False
+
+    def __init__(self, model_name_or_path: str | None = None) -> None:
+        self.name_or_path = model_name_or_path or "mistral-tekken-v3"
         try:
+            from pathlib import Path
+
             from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 
-            tok = MistralTokenizer.v3(is_tekken=True)
+            if model_name_or_path is None:
+                tok = MistralTokenizer.v3(is_tekken=True)
+            elif Path(model_name_or_path).is_file():
+                tok = MistralTokenizer.from_file(model_name_or_path)
+            elif "/" in model_name_or_path:
+                tok = MistralTokenizer.from_hf_hub(model_name_or_path)
+            else:
+                tok = MistralTokenizer.from_model(model_name_or_path)
             self._tok = tok.instruct_tokenizer.tokenizer
 
             self.vocab_size = self._tok.n_words
@@ -166,7 +208,7 @@ class TekkenHFWrapper(_NonHFTokenizerWrapper):
     def encode(
         self, string: str, add_special_tokens: bool = False, **kwargs
     ) -> list[int]:
-        return self._tok.encode(string, add_special_tokens, add_special_tokens)
+        return self._tok.encode(string, bos=add_special_tokens, eos=False)
 
     def decode(self, tokens, skip_special_tokens: bool = True, **kwargs) -> str:
         if isinstance(tokens, int):
@@ -185,10 +227,14 @@ class TikTokenHFWrapper(_NonHFTokenizerWrapper):
     """Wraps tiktoken to match the HuggingFace tokenizer interface for HFLM."""
 
     def __init__(self, encoding_name: str) -> None:
+        self.name_or_path = encoding_name
         try:
             import tiktoken
 
-            self._tok = tiktoken.encoding_for_model(encoding_name)
+            try:
+                self._tok = tiktoken.encoding_for_model(encoding_name)
+            except KeyError:
+                self._tok = tiktoken.get_encoding(encoding_name)
             self.vocab_size = self._tok.n_vocab
         except ModuleNotFoundError as e:
             raise ModuleNotFoundError(
@@ -220,7 +266,7 @@ class HFLM(TemplateLM):
     """
 
     AUTO_MODEL_CLASS = None
-    _DEFAULT_MAX_LENGTH = 2048
+    _DEFAULT_MAX_LENGTH = DEFAULT_MAX_LENGTH
 
     def __init__(
         self,
@@ -297,8 +343,9 @@ class HFLM(TemplateLM):
                 which speeds up single-token loglikelihood tasks.
             max_length: Maximum input sequence length in tokens. If ``None``,
                 auto-detected from the model config (``n_positions``,
-                ``max_position_embeddings``, or ``n_ctx``). Falls back to 2048
-                if the config does not specify a value.
+                ``max_position_embeddings``, or ``n_ctx``), preferring a nested
+                ``text_config`` for multimodal models (e.g. Gemma3). Falls back
+                to 2048 if the config does not specify a value.
             device: Device to place the model on (e.g. ``"cuda"``, ``"cpu"``,
                 ``"cuda:0"``, ``"mps"``). Ignored when using ``parallelize=True``
                 or multi-process ``accelerate launch``.
@@ -554,6 +601,7 @@ class HFLM(TemplateLM):
         self.truncation = truncation
         self.logits_cache = logits_cache
         self.vocab_size = self.tokenizer.vocab_size
+        self.tokenizer_prefix_stable = getattr(self.tokenizer, "is_prefix_stable", True)
         # select (or create) a pad token to use
         self.tokenizer = configure_pad_token(self.tokenizer, model_config=self.config)
         self.chat_template_args = (
@@ -696,7 +744,6 @@ class HFLM(TemplateLM):
 
         args = {}
         if parallelize:  # Model parallelism will be used
-            max_memory = {}
             if max_memory_per_gpu is not None:  # Using the provided memory requirements
                 max_memory_per_gpu_map = {
                     device_idx: max_memory_per_gpu for device_idx in range(gpus)
@@ -715,14 +762,15 @@ class HFLM(TemplateLM):
                 else:
                     max_memory_per_gpu_map = max_memory_all_gpus
 
-            args["max_memory"] = max_memory_per_gpu_map
+            max_memory = dict(max_memory_per_gpu_map)
+            if max_cpu_memory is not None:
+                max_memory["cpu"] = max_cpu_memory
+
+            args["max_memory"] = max_memory
             args["device_map"] = "auto" if device_map is None else device_map
             eval_logger.info(
                 f"Model parallel was set to True, setting max memory per GPU to {max_memory_per_gpu_map} and device map to {args.get('device_map')}"
             )
-
-            if max_cpu_memory is not None:
-                max_memory["cpu"] = max_cpu_memory
 
             args["offload_folder"] = offload_folder
         elif (
@@ -775,15 +823,9 @@ class HFLM(TemplateLM):
     def max_length(self) -> int:
         if self._max_length:  # if max length manually set, return it
             return self._max_length
-        seqlen_config_attrs = ("n_positions", "max_position_embeddings", "n_ctx")
-        for attr in seqlen_config_attrs:
-            if hasattr(self.model.config, attr):
-                return getattr(self.model.config, attr)
-        if hasattr(self.tokenizer, "model_max_length"):
-            if self.tokenizer.model_max_length == TOKENIZER_INFINITY:
-                return self._DEFAULT_MAX_LENGTH
-            return self.tokenizer.model_max_length
-        return self._DEFAULT_MAX_LENGTH
+        return resolve_max_length(
+            self.model.config, self.tokenizer, default=self._DEFAULT_MAX_LENGTH
+        )
 
     @property
     def max_gen_toks(self) -> int:
@@ -1113,7 +1155,16 @@ class HFLM(TemplateLM):
             self.tokenizer = TokenMonsterHFWrapper(vocab_name)
             return
         if tokenizer_backend == "tekken":
-            self.tokenizer = TekkenHFWrapper()
+            model_name_or_path = (
+                tokenizer
+                if isinstance(tokenizer, str)
+                else (
+                    pretrained
+                    if isinstance(pretrained, str)
+                    else getattr(getattr(self, "model", None), "name_or_path", None)
+                )
+            )
+            self.tokenizer = TekkenHFWrapper(model_name_or_path)
             return
         if tokenizer_backend == "tiktoken":
             encoding_name = (
@@ -1228,29 +1279,6 @@ class HFLM(TemplateLM):
 
         clear_torch_cache()
         return batch_size
-
-    def _encode_pair(
-        self, context: str, continuation: str
-    ) -> tuple[list[int], list[int]]:
-        if not isinstance(self.tokenizer, _NonHFTokenizerWrapper):
-            return super()._encode_pair(context, continuation)
-
-        # Non-split-stable tokenizers (tokenmonster, tekken): the standard
-        # whole_enc[len(context_enc):] split can yield an empty continuation when
-        # the continuation merges with the last context token.  Encode the full
-        # sequence jointly to get whole_enc, then fall back to independent
-        # continuation encoding if the split gives nothing.
-        n_spaces = len(context) - len(context.rstrip())
-        if n_spaces > 0:
-            continuation = context[-n_spaces:] + continuation
-            context = context[:-n_spaces]
-
-        whole_enc = self.tok_encode(context + continuation)
-        context_enc = self.tok_encode(context)
-        continuation_enc = whole_enc[len(context_enc) :]
-        if not continuation_enc:
-            continuation_enc = self.tok_encode(continuation, add_special_tokens=False)
-        return context_enc, continuation_enc
 
     def tok_encode(
         self,
@@ -1465,7 +1493,12 @@ class HFLM(TemplateLM):
                 map(
                     utils.make_disjoint_window,
                     utils.get_rolling_token_windows(
-                        token_list=self.tok_encode(string),
+                        token_list=self.tok_encode(
+                            string,
+                            add_special_tokens=False
+                            if self.backend == "causal"
+                            else None,
+                        ),
                         prefix_token=self.prefix_token_id,
                         max_seq_len=self.max_length,
                         context_len=1,

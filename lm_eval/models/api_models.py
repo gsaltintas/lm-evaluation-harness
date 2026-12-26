@@ -107,9 +107,10 @@ class TemplateAPI(TemplateLM):
 
     def __init__(
         self,
-        model: str = None,
-        pretrained: str = None,  # `model` takes precedence over `pretrained` when passed.
-        base_url: str = None,
+        model: str | None = None,
+        pretrained: str
+        | None = None,  # `model` takes precedence over `pretrained` when passed.
+        base_url: str | None = None,
         tokenizer: str | None = None,
         # Loglikelihood tasks require a tokenizer to calculate context lengths,
         # however the requests can be sent as a string if the API doesn't support token inputs.
@@ -133,7 +134,7 @@ class TemplateAPI(TemplateLM):
         seed: int = 1234,
         max_length: int | None = 2048,
         add_bos_token: bool = False,
-        custom_prefix_token_id: int = None,
+        custom_prefix_token_id: int | None = None,
         # send the requests as tokens or strings
         tokenized_requests: bool = True,
         trust_remote_code: bool = False,
@@ -142,7 +143,7 @@ class TemplateAPI(TemplateLM):
         verify_certificate: bool = True,
         ca_cert_path: str | None = None,
         auth_token: str | None = None,
-        eos_string: str = None,
+        eos_string: str | None = None,
         # timeout in seconds
         timeout: int = 300,
         header: dict[str, str] | None = None,
@@ -168,11 +169,14 @@ class TemplateAPI(TemplateLM):
             eval_logger.warning(
                 "Automatic batch size is not supported for API models. Defaulting to batch size 1."
             )
+            self._batch_size = 1
         elif int(batch_size) > 1:
             eval_logger.warning(
                 "Batch size > 1 detected. Ensure your API supports batched requests with varying total sequence lengths."
             )
-        self._batch_size = int(batch_size) if batch_size != "auto" else 1
+            self._batch_size = int(batch_size)
+        else:
+            self._batch_size = int(batch_size)
         self._truncate = truncate
         self._max_gen_toks = int(max_gen_toks)
         self._seed = int(seed)
@@ -219,7 +223,10 @@ class TemplateAPI(TemplateLM):
                     try:
                         import tiktoken
 
-                        self.tokenizer = tiktoken.encoding_for_model(self.model)
+                        try:
+                            self.tokenizer = tiktoken.encoding_for_model(self.model)
+                        except KeyError:
+                            self.tokenizer = tiktoken.get_encoding(self.model)
                     except ModuleNotFoundError as e:
                         raise ModuleNotFoundError(
                             "Attempted to use 'openai' LM type, but the package `tiktoken` is not installed. "
@@ -258,11 +265,20 @@ class TemplateAPI(TemplateLM):
                         ) from e
                 elif self.tokenizer_backend == "tekken":
                     try:
+                        from pathlib import Path
+
                         from mistral_common.tokens.tokenizers.mistral import (
                             MistralTokenizer as MistralTok,
                         )
 
-                        tok = MistralTok.v3(is_tekken=True)
+                        if not self.model:
+                            tok = MistralTok.v3(is_tekken=True)
+                        elif Path(self.model).is_file():
+                            tok = MistralTok.from_file(self.model)
+                        elif "/" in self.model:
+                            tok = MistralTok.from_hf_hub(self.model)
+                        else:
+                            tok = MistralTok.from_model(self.model)
                         self.tokenizer = tok.instruct_tokenizer.tokenizer
                     except ModuleNotFoundError as e:
                         raise ModuleNotFoundError(
@@ -288,7 +304,7 @@ class TemplateAPI(TemplateLM):
         generate: bool = True,
         gen_kwargs: dict | None = None,
         seed: int = 1234,
-        eos: str = None,
+        eos: str | None = None,
         **kwargs,
     ) -> dict:
         """This method is responsible for creating the json payload that will be sent to the API."""
@@ -328,8 +344,8 @@ class TemplateAPI(TemplateLM):
     @abc.abstractmethod
     def parse_logprobs(
         outputs: Any | list[Any],
-        tokens: list[list[int]] = None,
-        ctxlen: list[int] = None,
+        tokens: list[list[int]] | None = None,
+        ctxlen: list[int] | None = None,
         **kwargs,
     ) -> list[tuple[float, bool]]:
         """Method used to parse the logprobs from the (batched) API response. This method should return a list of tuples"""
@@ -434,7 +450,7 @@ class TemplateAPI(TemplateLM):
     def tok_encode(
         self,
         string: str,
-        left_truncate_len: int = None,
+        left_truncate_len: int | None = None,
         add_special_tokens: bool = False,
         truncation: bool = False,
         **kwargs,
@@ -444,7 +460,7 @@ class TemplateAPI(TemplateLM):
         elif self.tokenizer_backend == "huggingface":
             # by default for CausalLM - false or self.add_bos_token is set
             if not add_special_tokens:
-                add_special_tokens = False or self.add_bos_token
+                add_special_tokens = self.add_bos_token or False
             encoding: list[list[int]] | list[int] = self.tokenizer(
                 string,
                 add_special_tokens=add_special_tokens,
@@ -490,9 +506,11 @@ class TemplateAPI(TemplateLM):
             return encoding
         elif self.tokenizer_backend == "tekken":
             if isinstance(string, str):
-                encoding = self.tokenizer.encode(string, False, False)
+                encoding = self.tokenizer.encode(string, bos=False, eos=False)
             else:
-                encoding = [self.tokenizer.encode(s, False, False) for s in string]
+                encoding = [
+                    self.tokenizer.encode(s, bos=False, eos=False) for s in string
+                ]
 
             if left_truncate_len:
                 if isinstance(string, str):
@@ -504,7 +522,7 @@ class TemplateAPI(TemplateLM):
         else:
             try:
                 encoding = self.tokenizer.encode(string)
-            except Exception:
+            except Exception:  # noqa: BLE001 - custom tokenizers use different errors for batches
                 encoding = self.tokenizer.encode_batch(string)
             return encoding
 
@@ -541,6 +559,7 @@ class TemplateAPI(TemplateLM):
                 ),
                 headers=self.header,
                 verify=self.verify_certificate,
+                timeout=self.timeout,
             )
             if not response.ok:
                 eval_logger.warning(
@@ -561,7 +580,7 @@ class TemplateAPI(TemplateLM):
         messages: list[list[int]] | list[str] | list[JsonChatStr],
         *,
         generate: bool = True,
-        cache_keys: list = None,
+        cache_keys: list | None = None,
         ctxlens: list[int] | None = None,
         gen_kwargs: dict | None = None,
         **kwargs,
@@ -616,7 +635,7 @@ class TemplateAPI(TemplateLM):
                     answers.append(a)
 
             if cache_keys:
-                for res, cache in zip(answers, cache_keys, strict=True):
+                for res, cache in zip(answers, cache_keys, strict=False):
                     self.cache_hook.add_partial(cache_method, cache, res)
             return answers
         # If the retries also fail
@@ -624,7 +643,7 @@ class TemplateAPI(TemplateLM):
             eval_logger.error(
                 f"Exception:{e!r}, {locals().get('outputs', '(no outputs)')}, retrying."
             )
-            raise e
+            raise
         finally:
             if acquired:
                 sem.release()
@@ -658,7 +677,7 @@ class TemplateAPI(TemplateLM):
         cache_keys: list,
         *,
         generate: bool = True,
-        ctxlens: list[int] = None,
+        ctxlens: list[int] | None = None,
         **kwargs,
     ) -> list[list[str]] | list[list[tuple[float, bool]]]:
         ctxlens = ctxlens or [None] * len(requests)
@@ -692,7 +711,7 @@ class TemplateAPI(TemplateLM):
                     chunks(requests, n=self._batch_size),
                     chunks(cache_keys, n=self._batch_size),
                     chunks(ctxlens, n=self._batch_size),
-                    strict=True,
+                    strict=False,
                 )
             ]
 
@@ -740,7 +759,7 @@ class TemplateAPI(TemplateLM):
                         outputs=outputs, tokens=inputs, ctxlens=ctxlens
                     ),
                     cache_keys,
-                    strict=True,
+                    strict=False,
                 ):
                     if answer_ is not None:
                         res.append(answer_)
@@ -780,8 +799,7 @@ class TemplateAPI(TemplateLM):
                 f"Using max_images {self.max_images}. Set in the model args."
             )
             requests, all_gen_kwargs, auxiliary_args = zip(
-                *(req.args for req in requests),
-                strict=True,
+                *(req.args for req in requests), strict=False
             )
             requests = tuple(
                 JsonChatStr(
@@ -791,18 +809,29 @@ class TemplateAPI(TemplateLM):
                         )
                     )
                 )
-                for x, y in zip(requests, auxiliary_args, strict=True)
+                for x, y in zip(requests, auxiliary_args, strict=False)
             )
         else:
-            requests, all_gen_kwargs = zip(*(req.args for req in requests), strict=True)
+            requests, all_gen_kwargs = zip(
+                *(req.args for req in requests), strict=False
+            )
         if self.tokenized_requests:
             encodings_list = self.tok_encode(
                 requests, add_special_tokens=self.add_bos_token
             )
+            if self.add_bos_token and self.tokenizer_backend == "huggingface":
+                # add_special_tokens may leave BOS insertion disabled in the tokenizer.
+                bos_id = self.tokenizer.bos_token_id
+                if bos_id is not None:
+                    encodings_list = [
+                        ids if ids[:1] == [bos_id] else [bos_id, *ids]
+                        for ids in encodings_list
+                    ]
         else:
             encodings_list = [None] * len(requests)
         requests = [
-            (a, b, c) for a, b, c in zip(requests, all_gen_kwargs, encodings_list, strict=True)
+            (a, b, c)
+            for a, b, c in zip(requests, all_gen_kwargs, encodings_list, strict=False)
         ]
 
         re_ord = Collator(
@@ -820,7 +849,7 @@ class TemplateAPI(TemplateLM):
         if self._concurrent <= 1:
             pbar = tqdm(desc="Requesting API", total=len(requests))
             for chunk in chunked:
-                contexts, all_gen_kwargs, encodings_list = zip(*chunk, strict=True)
+                contexts, all_gen_kwargs, encodings_list = zip(*chunk, strict=False)
                 if self.tokenized_requests:
                     max_gen_toks = all_gen_kwargs[0].get(
                         "max_gen_toks", self._max_gen_toks
@@ -852,7 +881,7 @@ class TemplateAPI(TemplateLM):
                         contexts=contexts,
                     ),
                     contexts,
-                    strict=True,
+                    strict=False,
                 ):
                     # Always append to res to maintain the correct number of items
                     # even if generation failed (generated_text is None)
@@ -875,7 +904,7 @@ class TemplateAPI(TemplateLM):
                     pbar.update(1)
         else:
             for chunk in chunked:
-                contexts, all_gen_kwargs, encodings_list = zip(*chunk, strict=True)
+                contexts, all_gen_kwargs, encodings_list = zip(*chunk, strict=False)
                 if self.tokenized_requests:
                     max_gen_toks = all_gen_kwargs[0].get(
                         "max_gen_toks", self._max_gen_toks
@@ -903,8 +932,7 @@ class TemplateAPI(TemplateLM):
                     )
                 )
                 # Append results to res list
-                for r in results:
-                    res.append(r)
+                res.extend(results)
 
         return re_ord.get_original(res)
 

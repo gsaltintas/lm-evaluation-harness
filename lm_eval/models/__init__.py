@@ -26,16 +26,17 @@ MODEL_MAPPING = {
     "anthropic-chat": "lm_eval.models.anthropic_llms:AnthropicChat",
     "anthropic-chat-completions": "lm_eval.models.anthropic_llms:AnthropicChat",
     "anthropic-completions": "lm_eval.models.anthropic_llms:AnthropicLM",
+    "azure-openai-chat-completions": "lm_eval.models.openai_completions:AzureOpenaiChatCompletionsLM",
     "dummy": "lm_eval.models.dummy:DummyLM",
     "ggml": "lm_eval.models.gguf:GGUFLM",
     "gguf": "lm_eval.models.gguf:GGUFLM",
     "hf": "lm_eval.models.huggingface:HFLM",
-    "hf-audiolm-qwen": "lm_eval.models.hf_audiolm:HFAudioLM",
+    "hf-audiolm-qwen": "lm_eval.models.hf_audiolm:HFAUDIOLMQWEN",
     "hf-auto": "lm_eval.models.huggingface:HFLM",
     "hf-mistral3": "lm_eval.models.mistral3:Mistral3LM",
     "hf-multimodal": "lm_eval.models.hf_vlms:HFMultimodalLM",
     "huggingface": "lm_eval.models.huggingface:HFLM",
-    "ipex": "lm_eval.models.optimum_ipex:IPEXForCausalLM",
+    "ipex": "lm_eval.models.optimum_ipex:IPEXLM",
     "litellm": "lm_eval.models.litellm_llms:LiteLLMChatCompletion",
     "litellm-chat": "lm_eval.models.litellm_llms:LiteLLMChatCompletion",
     "litellm-chat-completions": "lm_eval.models.litellm_llms:LiteLLMChatCompletion",
@@ -44,7 +45,9 @@ MODEL_MAPPING = {
     "mamba_ssm": "lm_eval.models.mamba_lm:MambaLMWrapper",
     "megatron_lm": "lm_eval.models.megatron_lm:MegatronLMEval",
     "nemo_lm": "lm_eval.models.nemo_lm:NeMoLM",
-    "neuronx": "lm_eval.models.neuron_optimum:NeuronModelForCausalLM",
+    "neuronx": "lm_eval.models.neuron_optimum:NEURON_HF",
+    "onnxruntime": "lm_eval.models.onnxruntime_ort:ONNXRuntimeLM",
+    "onnxruntime-genai": "lm_eval.models.onnxruntime_genai:ONNXRuntimeGenAILM",
     "openai-chat-completions": "lm_eval.models.openai_completions:OpenAIChatCompletion",
     "openai-completions": "lm_eval.models.openai_completions:OpenAICompletionsAPI",
     "openvino": "lm_eval.models.optimum_lm:OptimumLM",
@@ -63,13 +66,16 @@ MODEL_MAPPING = {
 
 def _register_all_models():
     """Register all known models lazily in the registry."""
-    from lm_eval.api.registry import model_registry
+    from lm_eval.api.registry import load_plugins, model_registry
 
     for name, path in MODEL_MAPPING.items():
         # Only register if not already present (avoids conflicts when modules are imported)
         if name not in model_registry:
             # Register the lazy placeholder
             model_registry.register(name, target=path)
+
+    # Discover external backends advertised via entry points by installed packages.
+    load_plugins("lm_eval.models", model_registry)
 
 
 # Call registration on module import
